@@ -366,47 +366,36 @@ test('samples written twice at the same timestamp collapse to one row', async ()
 })
 
 /**
- * Host metadata with a country code and the manual order rewrite, as both
- * backends must answer it.
+ * The IP geolocation cache, as both backends must answer it: a lookup that
+ * never happened reads null, a failed lookup (country null) is stored too,
+ * codes are normalised, and a second write replaces the row.
  * @param store - an open store.
  */
-function exerciseMetaOrder(store) {
-  store.upsertMeta({
-    alias: 'm-a', displayName: 'Alpha', groupName: 'edge', tags: ['prod'], note: 'primary',
-    displayIndex: 9, hidden: true, expireAt: 1_800_000_000_000, price: 5, bandwidthGb: 1000, country: 'CN',
-  })
-  store.upsertMeta({ alias: 'm-b', displayIndex: 4 })
-
-  store.setOrder(['m-b', 'm-a'])
-  let byAlias = new Map(store.listMeta().map((row) => [row.alias, row]))
-  assert.equal(byAlias.get('m-b').displayIndex, 0, 'first in the order is index 0')
-  assert.equal(byAlias.get('m-a').displayIndex, 1, 'second in the order is index 1')
-  assert.equal(byAlias.get('m-a').country, 'CN', 'country survives setOrder')
-  assert.equal(byAlias.get('m-a').displayName, 'Alpha')
-  assert.equal(byAlias.get('m-a').groupName, 'edge')
-  assert.deepEqual(byAlias.get('m-a').tags, ['prod'])
-  assert.equal(byAlias.get('m-a').note, 'primary')
-  assert.equal(byAlias.get('m-a').hidden, true)
-  assert.equal(byAlias.get('m-a').expireAt, 1_800_000_000_000)
-  assert.equal(byAlias.get('m-a').price, 5)
-  assert.equal(byAlias.get('m-a').bandwidthGb, 1000)
-  assert.equal(byAlias.get('m-b').country, null, 'an unset country reads back as null')
-
-  // A host without a metadata row gets one, so a later edit cannot send it back to 0.
-  store.setOrder(['m-c', 'm-b', 'm-a'])
-  byAlias = new Map(store.listMeta().map((row) => [row.alias, row]))
-  assert.equal(byAlias.get('m-c').displayIndex, 0)
-  assert.equal(byAlias.get('m-c').country, null)
-  assert.equal(byAlias.get('m-c').displayName, null)
-  assert.equal(byAlias.get('m-a').displayIndex, 2)
-  assert.equal(byAlias.get('m-a').country, 'CN')
+function exerciseGeo(store) {
+  assert.equal(store.getGeo('203.0.113.9'), null, 'never looked up reads as null')
+  store.upsertGeo({ host: 'example.com', ip: '93.184.216.34', country: 'us', checkedAt: 1_000 })
+  store.upsertGeo({ host: '10.0.0.1', ip: null, country: null, checkedAt: 2_000 })
+  store.upsertGeo({ host: 'bad', ip: '1.2.3.4', country: 'ZZ', checkedAt: 3_000 })
+  assert.deepEqual(store.getGeo('example.com'),
+    { host: 'example.com', ip: '93.184.216.34', country: 'US', checkedAt: 1_000 },
+    'the answer is stored with the country normalised')
+  const miss = store.getGeo('10.0.0.1')
+  assert.equal(miss.country, null)
+  assert.equal(miss.checkedAt, 2_000, 'a failure keeps its own timestamp')
+  assert.equal(store.getGeo('bad').country, null, 'an unknown code reads back as unset')
+  store.upsertGeo({ host: 'example.com', ip: '93.184.216.35', country: 'JP', checkedAt: 5_000 })
+  assert.deepEqual(store.getGeo('example.com'),
+    { host: 'example.com', ip: '93.184.216.35', country: 'JP', checkedAt: 5_000 },
+    'the second write replaces the row')
+  store.deleteGeo('example.com')
+  assert.equal(store.getGeo('example.com'), null, 'a deleted row reads as never looked up')
 }
 
-test('host country and the manual order behave the same on both backends', async () => {
+test('the geo cache behaves the same on both backends', async () => {
   const sqlite = await openStore({ dshHome: tempRoot(), keep: 10 })
   try {
     assert.equal(sqlite.backend, 'sqlite')
-    exerciseMetaOrder(sqlite)
+    exerciseGeo(sqlite)
   } finally {
     sqlite.close()
   }
@@ -417,9 +406,24 @@ test('host country and the manual order behave the same on both backends', async
   const json = await openStore({ dshHome: blocked, keep: 10 })
   try {
     assert.equal(json.backend, 'json')
-    exerciseMetaOrder(json)
+    exerciseGeo(json)
   } finally {
     json.close()
+  }
+})
+
+test('the geo cache survives a restart', async () => {
+  const root = tempRoot()
+  const first = await openStore({ dshHome: root, keep: 10 })
+  assert.equal(first.backend, 'sqlite')
+  first.upsertGeo({ host: '198.51.100.7', ip: '198.51.100.7', country: 'de', checkedAt: 4_000 })
+  first.close()
+  const reopened = await openStore({ dshHome: root, keep: 10 })
+  try {
+    assert.deepEqual(reopened.getGeo('198.51.100.7'),
+      { host: '198.51.100.7', ip: '198.51.100.7', country: 'DE', checkedAt: 4_000 })
+  } finally {
+    reopened.close()
   }
 })
 

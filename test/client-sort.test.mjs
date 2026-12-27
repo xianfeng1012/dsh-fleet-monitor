@@ -1,6 +1,6 @@
 /**
  * Sorting the servers table: the state machine, the comparator, the header wiring,
- * the manual (drag) order, the country badge and the selection helpers.
+ * the stored order, the country badge and the selection helpers.
  *
  * The bundle has no test renderer, so this file does what `client.test.mjs` does
  * for the page: load the script the way the host does, then call the exported test
@@ -56,7 +56,6 @@ const {
   SORT_SPEC,
   ORDER_STORAGE_KEY,
   LEGACY_ORDER_STORAGE_KEY,
-  MANUAL_KEY,
   DEFAULT_ORDER,
   normalizeOrder,
   SortHeader,
@@ -64,7 +63,6 @@ const {
   sortNodes,
   readStoredOrder,
   storeOrder,
-  moveItem,
   ISO_COUNTRY_CODES,
   COUNTRY_OPTIONS,
   flagEmoji,
@@ -143,7 +141,7 @@ function memoryStorage() {
 // ── columns and comparator ─────────────────────────────────────────────────
 
 test('the comparator covers exactly the sortable columns', () => {
-  assert.equal(HOST_COLUMNS[0], 'select', 'the checkbox and drag grip open the row')
+  assert.equal(HOST_COLUMNS[0], 'select', 'the checkbox opens the row')
   assert.deepEqual(
     SORTABLE_COLUMNS,
     HOST_COLUMNS.filter((column) => column !== 'actions' && column !== 'select'),
@@ -156,8 +154,7 @@ test('the comparator covers exactly the sortable columns', () => {
   )
   assert.ok(!SORTABLE_COLUMNS.includes('actions'), 'the actions column has nothing to sort by')
   assert.ok(!SORTABLE_COLUMNS.includes('select'), 'the checkbox column has nothing to sort by')
-  assert.ok(!SORTABLE_COLUMNS.includes(MANUAL_KEY), 'manual is an order, not a column')
-  assert.equal(MANUAL_KEY, 'manual')
+  assert.ok(!SORTABLE_COLUMNS.includes('manual'), 'the removed manual order is not a column')
 })
 
 test('status sorts online first, and the second click puts offline on top', () => {
@@ -260,30 +257,13 @@ test('an order naming a column that no longer exists falls back to the alias', (
   assert.deepEqual(aliases(sortNodes(nodes, { key: undefined, dir: 'asc' })), ['a', 'b'])
 })
 
-// ── manual order ───────────────────────────────────────────────────────────
+// ── stored order ───────────────────────────────────────────────────────────
 
-test('manual order reads displayIndex ascending, stable on ties', () => {
-  const nodes = [
-    host({ alias: 'c', displayIndex: 2 }),
-    host({ alias: 'a', displayIndex: 0 }),
-    host({ alias: 'b', displayIndex: 1 }),
-    host({ alias: 'd', displayIndex: undefined }),
-    host({ alias: 'e', displayIndex: Number.NaN }),
-  ]
-  // Missing/NaN read as 0, so they tie at the front, ordered by alias.
-  assert.deepEqual(aliases(sortNodes(nodes, { key: 'manual', dir: 'asc' })), ['a', 'd', 'e', 'b', 'c'])
-  assert.deepEqual(aliases(sortNodes(nodes, { key: 'manual', dir: 'desc' })), ['a', 'd', 'e', 'b', 'c'],
-    'manual has no direction: descending is the same order')
-  const before = aliases(nodes)
-  sortNodes(nodes, { key: 'manual', dir: 'asc' })
-  assert.deepEqual(aliases(nodes), before, 'the snapshot array is not reordered in place')
-})
-
-test('manual is the default order and the stored order round-trips', () => {
-  assert.deepEqual(DEFAULT_ORDER, { key: 'manual', dir: 'asc' })
+test('the default order is the alias column ascending and the stored order round-trips', () => {
+  assert.deepEqual(DEFAULT_ORDER, { key: 'alias', dir: 'asc' })
   const storage = memoryStorage()
   withStorage(storage, () => {
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'nothing written yet')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'nothing written yet')
 
     storeOrder({ key: 'cpu', dir: 'desc' })
     assert.deepEqual(readStoredOrder(), { key: 'cpu', dir: 'desc' }, 'round trip')
@@ -292,49 +272,50 @@ test('manual is the default order and the stored order round-trips', () => {
   })
 })
 
-test('a stored order naming a dead column or direction falls back to manual', () => {
+test('a stored order naming a dead column or direction falls back to the default', () => {
   const storage = memoryStorage()
   withStorage(storage, () => {
     const write = (value) => storage.stored.set(ORDER_STORAGE_KEY, value)
     write('{ not json')
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'broken json')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'broken json')
     write('null')
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'json null')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'json null')
     write(JSON.stringify({ key: 'actions', dir: 'desc' }))
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'a column that cannot sort')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'a column that cannot sort')
     write(JSON.stringify({ key: 'select', dir: 'desc' }))
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'the checkbox column cannot sort')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'the checkbox column cannot sort')
     write(JSON.stringify({ key: 'cpu', dir: 'sideways' }))
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'an unknown direction')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'an unknown direction')
     write(JSON.stringify({ key: 'net', dir: 'desc' }))
     assert.deepEqual(readStoredOrder(), { key: 'net', dir: 'desc' }, 'a valid order survives')
+    // v2 briefly stored the drag order; a leftover value is not a sortable column.
+    write(JSON.stringify({ key: 'manual', dir: 'asc' }))
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'the removed manual order falls back')
     write(JSON.stringify({ key: 'manual', dir: 'desc' }))
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'manual has no direction')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' })
   })
 })
 
-test('a v1 stored order migrates: the old default becomes manual, a real choice is kept', () => {
+test('a v1 stored order is kept and a v2 value wins over it', () => {
   const storage = memoryStorage()
   withStorage(storage, () => {
     const writeLegacy = (value) => storage.stored.set(LEGACY_ORDER_STORAGE_KEY, value)
     writeLegacy(JSON.stringify({ key: 'alias', dir: 'asc' }))
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'old default → new default')
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'a v1 default is still a valid order')
     writeLegacy(JSON.stringify({ key: 'cpu', dir: 'desc' }))
     assert.deepEqual(readStoredOrder(), { key: 'cpu', dir: 'desc' }, 'a real v1 choice is kept')
-    writeLegacy(JSON.stringify({ key: 'alias', dir: 'desc' }))
-    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'desc' }, 'alias descending is not the default')
     writeLegacy('{ broken')
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' }, 'broken legacy json → manual')
-    // A v2 value wins over whatever v1 still holds.
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' }, 'broken legacy json → default')
     writeLegacy(JSON.stringify({ key: 'cpu', dir: 'desc' }))
     storage.stored.set(ORDER_STORAGE_KEY, JSON.stringify({ key: 'mem', dir: 'asc' }))
     assert.deepEqual(readStoredOrder(), { key: 'mem', dir: 'asc' })
   })
 })
 
-test('normalizeOrder accepts manual and sortable columns only', () => {
-  assert.deepEqual(normalizeOrder({ key: 'manual', dir: 'desc' }), { key: 'manual', dir: 'asc' })
+test('normalizeOrder accepts sortable columns only', () => {
   assert.deepEqual(normalizeOrder({ key: 'cpu', dir: 'desc' }), { key: 'cpu', dir: 'desc' })
+  assert.deepEqual(normalizeOrder({ key: 'alias', dir: 'asc' }), { key: 'alias', dir: 'asc' })
+  assert.equal(normalizeOrder({ key: 'manual', dir: 'asc' }), null, 'the drag order was removed in 0.3.1')
   assert.equal(normalizeOrder({ key: 'select', dir: 'asc' }), null)
   assert.equal(normalizeOrder({ key: 'actions', dir: 'asc' }), null)
   assert.equal(normalizeOrder({ key: 'cpu', dir: 'up' }), null)
@@ -347,35 +328,9 @@ test('a blocked storage does not stop the panel from sorting', () => {
     getItem() { throw new Error('storage disabled') },
     setItem() { throw new Error('storage disabled') },
   }, () => {
-    assert.deepEqual(readStoredOrder(), { key: 'manual', dir: 'asc' })
+    assert.deepEqual(readStoredOrder(), { key: 'alias', dir: 'asc' })
     assert.doesNotThrow(() => storeOrder({ key: 'mem', dir: 'asc' }))
   })
-})
-
-test('moveItem moves one entry and refuses out-of-range or no-op indexes', () => {
-  const list = ['a', 'b', 'c', 'd']
-  assert.deepEqual(moveItem(list, 0, 2), ['b', 'c', 'a', 'd'], 'down')
-  assert.deepEqual(moveItem(list, 3, 1), ['a', 'd', 'b', 'c'], 'up')
-  assert.deepEqual(list, ['a', 'b', 'c', 'd'], 'input untouched')
-  assert.deepEqual(moveItem(list, 1, 1), list, 'same place is a no-op')
-  assert.deepEqual(moveItem(list, -1, 2), list, 'negative from')
-  assert.deepEqual(moveItem(list, 0, 9), list, 'to past the end')
-  assert.deepEqual(moveItem(list, 1.5, 2), list, 'non-integer')
-  assert.notEqual(moveItem(list, 0, 0), list, 'always a fresh array')
-})
-
-test('a drag preview equals a move followed by sorting the committed index', () => {
-  const nodes = [
-    host({ alias: 'a', displayIndex: 0 }),
-    host({ alias: 'b', displayIndex: 1 }),
-    host({ alias: 'c', displayIndex: 2 }),
-  ]
-  // Dragging 'a' over 'c' previews with moveItem on the visible list, then commits
-  // the resulting alias order as display indexes.
-  const preview = moveItem(aliases(nodes), 0, 2)
-  assert.deepEqual(preview, ['b', 'c', 'a'])
-  const committed = nodes.map((node) => ({ ...node, displayIndex: preview.indexOf(node.alias) }))
-  assert.deepEqual(aliases(sortNodes(committed, { key: 'manual', dir: 'asc' })), ['b', 'c', 'a'])
 })
 
 // ── order transitions ──────────────────────────────────────────────────────
@@ -384,19 +339,11 @@ test('one click per column, the same click reverses, two clicks return', () => {
   assert.deepEqual(nextOrder({ key: 'alias', dir: 'asc' }, 'cpu'), { key: 'cpu', dir: 'desc' })
   assert.deepEqual(nextOrder({ key: 'cpu', dir: 'desc' }, 'cpu'), { key: 'cpu', dir: 'asc' })
   assert.deepEqual(nextOrder({ key: 'cpu', dir: 'asc' }, 'latency'), { key: 'latency', dir: 'asc' })
-  assert.deepEqual(nextOrder({ key: 'manual', dir: 'asc' }, 'cpu'), { key: 'cpu', dir: 'desc' },
-    'leaving manual starts the column in its natural direction')
-
   const first = nextOrder({ key: 'alias', dir: 'asc' }, 'status')
   assert.deepEqual(first, { key: 'status', dir: 'asc' }, 'online first on the first click')
   const second = nextOrder(first, 'status')
   assert.deepEqual(second, { key: 'status', dir: 'desc' }, 'offline first on the second')
   assert.deepEqual(nextOrder(second, 'status'), first, 'the third click comes back')
-})
-
-test('choosing manual always yields the directionless manual order', () => {
-  assert.deepEqual(nextOrder({ key: 'cpu', dir: 'desc' }, 'manual'), { key: 'manual', dir: 'asc' })
-  assert.deepEqual(nextOrder({ key: 'manual', dir: 'asc' }, 'manual'), { key: 'manual', dir: 'asc' })
 })
 
 // ── country badge ──────────────────────────────────────────────────────────
@@ -510,21 +457,29 @@ test('the table header is built from the shared column list', () => {
   )
 })
 
-test('the toolbar picker offers manual before every sortable column', () => {
-  const start = SOURCE.indexOf("className: 'fm-select',", SOURCE.indexOf("t('sort.hint')"))
-  assert.notEqual(start, -1)
-  const chunk = SOURCE.slice(start, start + 1400)
-  const manualAt = chunk.indexOf("h('option', { key: MANUAL_KEY")
-  const columnsAt = chunk.indexOf('SORTABLE_COLUMNS.map((key) => (')
-  assert.ok(manualAt !== -1 && columnsAt !== -1 && manualAt < columnsAt, 'manual is the first option')
-  assert.ok(chunk.includes("t('sort.manual')"), 'manual has a label')
-  assert.ok(SOURCE.includes("disabled: order.key === MANUAL_KEY"), 'direction is disabled in manual order')
+test('the toolbar picker offers every sortable column, never the removed manual order', () => {
+  const titleAt = SOURCE.lastIndexOf("title: t('sort.hint'),")
+  assert.notEqual(titleAt, -1, 'the toolbar picker carries the sort hint')
+  const picker = SOURCE.slice(titleAt, titleAt + 1000)
+  assert.ok(picker.includes('SORTABLE_COLUMNS.map((key) => ('), 'the options come from the shared sortable list')
+  assert.ok(picker.includes("t(`sort.${key}`)"), 'every option label is the column label')
+  assert.equal(picker.indexOf("h('option', { key: MANUAL_KEY"), -1, 'no manual option is rendered')
+  assert.equal(picker.indexOf("t('sort.manual')"), -1, 'no manual label is referenced')
+  assert.equal(picker.indexOf('manual'), -1, 'no manual branch is left in the picker')
+  const dirAt = SOURCE.indexOf("'data-sort-dir': order.dir")
+  assert.notEqual(dirAt, -1, 'the direction button exists for both views')
+  const button = SOURCE.slice(dirAt - 260, dirAt + 260)
+  assert.equal(button.includes('disabled'), false, 'the direction is never locked')
+  assert.ok(button.includes("dir: prev.dir === 'asc' ? 'desc' : 'asc'"), 'the button flips the direction')
 })
 
-test('the drag grip and the checkbox are wired in the row source', () => {
-  assert.ok(SOURCE.includes("'data-drag-handle': node.alias"), 'the grip can be found for refocusing')
-  assert.ok(SOURCE.includes('onPointerDown: (event) => props.onGripDown?.(node.alias, event)'), 'pointer drag starts at the grip')
-  assert.ok(SOURCE.includes('onKeyDown: (event) => props.onGripKey?.(node.alias, event)'), 'keyboard reorder starts at the grip')
+test('the drag reorder is gone while the checkbox row wiring stays', () => {
+  for (const gone of [
+    'data-drag-handle', 'onGripDown', 'onGripKey', 'fm-grip', 'dragEnabled',
+    'moveItem', 'saveOrder', "key: 'manual'", 'sort.manual', 'meta/order', 'dragNote', 'dragOver',
+  ]) {
+    assert.ok(!SOURCE.includes(gone), `the client no longer carries ${gone}`)
+  }
   assert.ok(SOURCE.includes('disabled: !owned'), 'imported hosts cannot be bulk-selected')
   assert.ok(SOURCE.includes("t('select.imported')"), 'the disabled checkbox explains itself')
   assert.ok(SOURCE.includes('indeterminate = someChosen && !allChosen'), 'select-all shows a partial state')
@@ -532,7 +487,15 @@ test('the drag grip and the checkbox are wired in the row source', () => {
   assert.ok(SOURCE.includes('await hostsApi.removeMany(aliases)'), 'bulk delete uses the batch endpoint')
 })
 
-test('every sorting, selection, drag and country string exists in both dictionaries', () => {
+test('the country badge falls back from the manual pick to the server lookup', () => {
+  assert.ok(
+    SOURCE.includes('country: meta?.country ?? node.country ?? null'),
+    'a manual pick overrides the IP-geolocated country, which is used when unset',
+  )
+  assert.ok(SOURCE.includes("t('meta.countryHint')"), 'the country form explains the auto-detection')
+})
+
+test('every sorting, selection and country string exists in both dictionaries', () => {
   // A missing key does not fail loudly: `translate` falls back to the raw key, so
   // an English reader would see the literal text "sort.hint" in the header.
   const zhBlock = SOURCE.slice(SOURCE.indexOf('const zh = {'), SOURCE.indexOf('const en = {'))
@@ -543,11 +506,10 @@ test('every sorting, selection, drag and country string exists in both dictionar
   const keys = [
     ...SORTABLE_COLUMNS.map((column) => `sort.${column}`),
     'sort.hint', 'sort.asc', 'sort.desc', 'empty.clear',
-    'sort.manual', 'sort.manualHint', 'col.select',
+    'col.select',
     'select.all', 'select.row', 'select.imported',
     'bulk.selected', 'bulk.delete', 'bulk.clear', 'bulk.confirmTitle', 'bulk.confirmBody', 'bulk.sep', 'bulk.more',
-    'drag.grab', 'drag.blocked', 'drag.failed',
-    'meta.country', 'meta.countryNone',
+    'meta.country', 'meta.countryNone', 'meta.countryHint',
   ]
   for (const key of keys) {
     assert.ok(zhBlock.includes(`'${key}':`), `zh has ${key}`)
