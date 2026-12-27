@@ -364,3 +364,100 @@ test('samples written twice at the same timestamp collapse to one row', async ()
     store.close()
   }
 })
+
+/**
+ * Host metadata with a country code and the manual order rewrite, as both
+ * backends must answer it.
+ * @param store - an open store.
+ */
+function exerciseMetaOrder(store) {
+  store.upsertMeta({
+    alias: 'm-a', displayName: 'Alpha', groupName: 'edge', tags: ['prod'], note: 'primary',
+    displayIndex: 9, hidden: true, expireAt: 1_800_000_000_000, price: 5, bandwidthGb: 1000, country: 'CN',
+  })
+  store.upsertMeta({ alias: 'm-b', displayIndex: 4 })
+
+  store.setOrder(['m-b', 'm-a'])
+  let byAlias = new Map(store.listMeta().map((row) => [row.alias, row]))
+  assert.equal(byAlias.get('m-b').displayIndex, 0, 'first in the order is index 0')
+  assert.equal(byAlias.get('m-a').displayIndex, 1, 'second in the order is index 1')
+  assert.equal(byAlias.get('m-a').country, 'CN', 'country survives setOrder')
+  assert.equal(byAlias.get('m-a').displayName, 'Alpha')
+  assert.equal(byAlias.get('m-a').groupName, 'edge')
+  assert.deepEqual(byAlias.get('m-a').tags, ['prod'])
+  assert.equal(byAlias.get('m-a').note, 'primary')
+  assert.equal(byAlias.get('m-a').hidden, true)
+  assert.equal(byAlias.get('m-a').expireAt, 1_800_000_000_000)
+  assert.equal(byAlias.get('m-a').price, 5)
+  assert.equal(byAlias.get('m-a').bandwidthGb, 1000)
+  assert.equal(byAlias.get('m-b').country, null, 'an unset country reads back as null')
+
+  // A host without a metadata row gets one, so a later edit cannot send it back to 0.
+  store.setOrder(['m-c', 'm-b', 'm-a'])
+  byAlias = new Map(store.listMeta().map((row) => [row.alias, row]))
+  assert.equal(byAlias.get('m-c').displayIndex, 0)
+  assert.equal(byAlias.get('m-c').country, null)
+  assert.equal(byAlias.get('m-c').displayName, null)
+  assert.equal(byAlias.get('m-a').displayIndex, 2)
+  assert.equal(byAlias.get('m-a').country, 'CN')
+}
+
+test('host country and the manual order behave the same on both backends', async () => {
+  const sqlite = await openStore({ dshHome: tempRoot(), keep: 10 })
+  try {
+    assert.equal(sqlite.backend, 'sqlite')
+    exerciseMetaOrder(sqlite)
+  } finally {
+    sqlite.close()
+  }
+
+  const root = tempRoot()
+  const blocked = join(root, 'not-a-directory')
+  writeFileSync(blocked, 'x')
+  const json = await openStore({ dshHome: blocked, keep: 10 })
+  try {
+    assert.equal(json.backend, 'json')
+    exerciseMetaOrder(json)
+  } finally {
+    json.close()
+  }
+})
+
+test('a host_meta table from before 0.3.0 gains a country column in place', async () => {
+  const root = tempRoot()
+  const first = await openStore({ dshHome: root, keep: 10 })
+  assert.equal(first.backend, 'sqlite')
+  first.upsertMeta({ alias: 'old-1', displayName: 'Old', displayIndex: 3, tags: ['keep'], note: 'n' })
+  first.close()
+
+  // The exact state a 0.2.0 install has on disk: everything but `country`.
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite')
+  const db = new DatabaseSync(join(root, 'dsh-fleet-monitor.sqlite'))
+  db.exec('ALTER TABLE host_meta DROP COLUMN country')
+  db.close()
+
+  const upgraded = await openStore({ dshHome: root, keep: 10 })
+  try {
+    assert.equal(upgraded.backend, 'sqlite')
+    assert.ok(upgraded.migratedColumns.includes('country'), 'the added column is reported')
+    const [row] = upgraded.listMeta()
+    assert.equal(row.alias, 'old-1')
+    assert.equal(row.country, null, 'an old row reads as unset, not an error')
+    assert.equal(row.displayName, 'Old')
+    assert.equal(row.displayIndex, 3)
+    assert.deepEqual(row.tags, ['keep'])
+    upgraded.upsertMeta({ alias: 'old-1', displayName: 'Old', displayIndex: 3, country: 'JP' })
+    assert.equal(upgraded.listMeta()[0].country, 'JP', 'the new column takes writes')
+  } finally {
+    upgraded.close()
+  }
+
+  // Reopening must not re-append, and the country has to survive the restart.
+  const again = await openStore({ dshHome: root, keep: 10 })
+  try {
+    assert.deepEqual(again.migratedColumns, [])
+    assert.equal(again.listMeta()[0].country, 'JP')
+  } finally {
+    again.close()
+  }
+})

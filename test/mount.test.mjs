@@ -169,7 +169,7 @@ test('apply registers every surface inside a labelled effect', async () => {
   const { ctx, record } = fakeContext()
   await host.apply(ctx, fakeConfig(dshHome))
   try {
-    assert.equal(record.routes.length, 27, 'the dashboard, service monitor, alerts, notifications, tasks and the file browser each register their routes')
+    assert.equal(record.routes.length, 29, 'the dashboard, service monitor, alerts, notifications, tasks and the file browser each register their routes')
     assert.deepEqual(
       record.routes.map((entry) => entry.route.path).sort(),
       [
@@ -186,7 +186,9 @@ test('apply registers every surface inside a labelled effect', async () => {
         '/api/dsh-fleet-monitor/fs/upload',
         '/api/dsh-fleet-monitor/history',
         '/api/dsh-fleet-monitor/hosts',
+        '/api/dsh-fleet-monitor/hosts/delete',
         '/api/dsh-fleet-monitor/meta',
+        '/api/dsh-fleet-monitor/meta/order',
         '/api/dsh-fleet-monitor/notifications',
         '/api/dsh-fleet-monitor/notifications/groups',
         '/api/dsh-fleet-monitor/notifications/test',
@@ -263,7 +265,7 @@ test('the guard is released on unload so a reload can mount again', async () => 
   const dshHome = tempRoot()
   const first = fakeContext()
   await host.apply(first.ctx, fakeConfig(dshHome))
-  assert.equal(first.record.routes.length, 27)
+  assert.equal(first.record.routes.length, 29)
   unmount(first.record)
 
   // A reload evaluates the same module again; without a released guard this mount
@@ -271,7 +273,7 @@ test('the guard is released on unload so a reload can mount again', async () => 
   const second = fakeContext()
   await host.apply(second.ctx, fakeConfig(dshHome))
   try {
-    assert.equal(second.record.routes.length, 27, 'the reload mounted for real')
+    assert.equal(second.record.routes.length, 29, 'the reload mounted for real')
   } finally {
     unmount(second.record)
   }
@@ -289,7 +291,7 @@ test('a concurrent second mount queues instead of double-registering', async () 
     // Releasing the first must replay the queued mount.
     unmount(first.record)
     await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(second.record.routes.length, 27, 'the queued mount was replayed')
+    assert.equal(second.record.routes.length, 29, 'the queued mount was replayed')
     unmount(second.record)
   }
 })
@@ -313,7 +315,7 @@ test('a host without the optional capabilities still mounts', async () => {
   }
   await host.apply(ctx, fakeConfig(dshHome))
   try {
-    assert.equal(record.routes.length, 27, 'routes do not depend on the optional services')
+    assert.equal(record.routes.length, 29, 'routes do not depend on the optional services')
     assert.equal(record.sections.length, 0)
     assert.equal(record.effects.length, 4, 'routes, terminal, the collector, and the mount guard')
   } finally {

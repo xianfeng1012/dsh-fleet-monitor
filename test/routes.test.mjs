@@ -885,3 +885,158 @@ test('a task runs on demand and its output is readable from the run route', asyn
   await runRoute.handler(fakeRequest({ method: 'POST', url: API.taskRun, body: { id: 999 } }), noTask.response)
   assert.equal(noTask.state.status, 404)
 })
+
+// ── batch delete and manual order (0.3.0) ──────────────────────────────
+
+/** Add one panel-owned host straight through the store. */
+function addManaged(store, alias) {
+  store.upsertManaged({
+    alias, host: '10.0.0.50', port: 22, user: 'root', authKind: 'agent',
+    password: null, keyPath: null, passphrase: null, tags: [], note: null, groupName: null,
+  })
+}
+
+test('the batch delete route removes managed hosts and reports the rest as missing', async (t) => {
+  const { store, lookup } = hostRouteTable(t)
+  for (const alias of ['a', 'b', 'c']) addManaged(store, alias)
+  const del = lookup(API.hostsDelete)
+
+  for (const body of [{}, { aliases: 'a' }, { aliases: ['a', 7] }, { aliases: ['  '] }, { aliases: [] }]) {
+    const bad = fakeResponse()
+    await del.handler(fakeRequest({ method: 'POST', url: API.hostsDelete, body }), bad.response)
+    assert.equal(bad.state.status, 400, JSON.stringify(body))
+  }
+  const tooMany = fakeResponse()
+  await del.handler(fakeRequest({
+    method: 'POST', url: API.hostsDelete,
+    body: { aliases: Array.from({ length: 201 }, (_, index) => `h${index}`) },
+  }), tooMany.response)
+  assert.equal(tooMany.state.status, 400)
+  assert.match(JSON.parse(tooMany.body()).error, /too many/)
+
+  const ok = fakeResponse()
+  await del.handler(fakeRequest({
+    method: 'POST', url: API.hostsDelete,
+    body: { aliases: ['a', 'a', 'web-01', 'ghost', 'b'] },
+  }), ok.response)
+  assert.equal(ok.state.status, 200)
+  assert.deepEqual(JSON.parse(ok.body()), {
+    removed: ['a', 'b'],
+    missing: ['web-01', 'ghost'],
+  }, 'duplicates collapse, imported hosts are not deleted, unknown aliases are reported')
+  assert.deepEqual(store.listManaged().map((row) => row.alias), ['c'], 'only the selected managed hosts are gone')
+  assert.equal(store.listMeta().some((row) => row.alias === 'a'), false, 'metadata goes with the host')
+
+  const wrong = fakeResponse()
+  await del.handler(fakeRequest({ method: 'GET', url: API.hostsDelete }), wrong.response)
+  assert.equal(wrong.state.status, 405)
+})
+
+test('the meta order route renumbers displayIndex and keeps every other field', async (t) => {
+  const { store, lookup } = hostRouteTable(t)
+  addManaged(store, 'a')
+  addManaged(store, 'b')
+  const meta = lookup(API.meta)
+  const order = lookup(API.metaOrder)
+
+  const saved = fakeResponse()
+  await meta.handler(fakeRequest({
+    method: 'POST', url: API.meta,
+    body: { alias: 'a', displayName: 'Alpha', groupName: 'edge', tags: ['prod'], note: 'primary', country: 'cn', displayIndex: 9 },
+  }), saved.response)
+  assert.equal(saved.state.status, 200)
+  assert.equal(JSON.parse(saved.body()).meta.country, 'CN', 'the country is normalised to upper case')
+
+  for (const body of [{}, { aliases: 'a' }, { aliases: ['a', 3] }, { aliases: [''] }, { aliases: [] }]) {
+    const bad = fakeResponse()
+    await order.handler(fakeRequest({ method: 'POST', url: API.metaOrder, body }), bad.response)
+    assert.equal(bad.state.status, 400, JSON.stringify(body))
+  }
+  const tooMany = fakeResponse()
+  await order.handler(fakeRequest({
+    method: 'POST', url: API.metaOrder,
+    body: { aliases: Array.from({ length: 2001 }, (_, index) => `h${index}`) },
+  }), tooMany.response)
+  assert.equal(tooMany.state.status, 400)
+
+  const unknown = fakeResponse()
+  await order.handler(fakeRequest({
+    method: 'POST', url: API.metaOrder, body: { aliases: ['a', 'nope', 'nope-2'] },
+  }), unknown.response)
+  assert.equal(unknown.state.status, 400)
+  assert.deepEqual(JSON.parse(unknown.body()), { error: 'unknown alias', unknown: ['nope', 'nope-2'] })
+  assert.equal(store.listMeta().find((row) => row.alias === 'a').displayIndex, 9, 'a refused order writes nothing')
+
+  // db-01 is in the snapshot, web-01 is imported, a and b are managed: all known.
+  const ok = fakeResponse()
+  await order.handler(fakeRequest({
+    method: 'POST', url: API.metaOrder, body: { aliases: ['db-01', 'b', 'a', 'web-01', 'a'] },
+  }), ok.response)
+  assert.equal(ok.state.status, 200)
+  const indexes = new Map(JSON.parse(ok.body()).meta.map((row) => [row.alias, row.displayIndex]))
+  assert.equal(indexes.get('db-01'), 0)
+  assert.equal(indexes.get('b'), 1, 'a managed host with no metadata row gets one')
+  assert.equal(indexes.get('a'), 2, 'a duplicate later in the list does not move the host')
+  assert.equal(indexes.get('web-01'), 3)
+
+  const a = store.listMeta().find((row) => row.alias === 'a')
+  assert.equal(a.country, 'CN', 'setOrder keeps the country')
+  assert.equal(a.displayName, 'Alpha')
+  assert.equal(a.groupName, 'edge')
+  assert.deepEqual(a.tags, ['prod'])
+  assert.equal(a.note, 'primary')
+
+  const wrong = fakeResponse()
+  await order.handler(fakeRequest({ method: 'GET', url: API.metaOrder }), wrong.response)
+  assert.equal(wrong.state.status, 405)
+})
+
+test('editing metadata without displayIndex or country keeps both', async (t) => {
+  const { store, lookup } = hostRouteTable(t)
+  addManaged(store, 'a')
+  const meta = lookup(API.meta)
+  const order = lookup(API.metaOrder)
+
+  // First write: nothing stored yet, so the order is index 0 and the country unset.
+  const first = fakeResponse()
+  await meta.handler(fakeRequest({
+    method: 'POST', url: API.meta, body: { alias: 'a', displayName: 'A', country: 'jp' },
+  }), first.response)
+  assert.equal(first.state.status, 200)
+  const firstRow = JSON.parse(first.body()).meta
+  assert.equal(firstRow.displayIndex, 0)
+  assert.equal(firstRow.country, 'JP')
+
+  // Move the host to index 1 (db-01 is first), then edit its name with a payload
+  // that predates the manual order: no displayIndex, no country.
+  const ordered = fakeResponse()
+  await order.handler(fakeRequest({
+    method: 'POST', url: API.metaOrder, body: { aliases: ['db-01', 'a'] },
+  }), ordered.response)
+  assert.equal(ordered.state.status, 200)
+  assert.equal(store.listMeta().find((row) => row.alias === 'a').displayIndex, 1)
+
+  const edited = fakeResponse()
+  await meta.handler(fakeRequest({
+    method: 'POST', url: API.meta, body: { alias: 'a', displayName: 'A renamed' },
+  }), edited.response)
+  assert.equal(edited.state.status, 200)
+  const editedRow = JSON.parse(edited.body()).meta
+  assert.equal(editedRow.displayName, 'A renamed')
+  assert.equal(editedRow.displayIndex, 1, 'an absent displayIndex keeps the stored position')
+  assert.equal(editedRow.country, 'JP', 'an absent country keeps the stored code')
+
+  const invalid = fakeResponse()
+  await meta.handler(fakeRequest({
+    method: 'POST', url: API.meta, body: { alias: 'a', displayName: 'A renamed', country: 'zz' },
+  }), invalid.response)
+  assert.equal(invalid.state.status, 200)
+  assert.equal(JSON.parse(invalid.body()).meta.country, null, 'a code outside the list is stored as unset')
+
+  const cleared = fakeResponse()
+  await meta.handler(fakeRequest({
+    method: 'POST', url: API.meta, body: { alias: 'a', displayName: 'A renamed', country: null },
+  }), cleared.response)
+  assert.equal(cleared.state.status, 200)
+  assert.equal(JSON.parse(cleared.body()).meta.country, null, 'an explicit null clears the country')
+})
